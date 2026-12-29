@@ -1,0 +1,77 @@
+name: Arquemestre Android smoke test
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout pinned public test tool
+        uses: actions/checkout@v4
+        with:
+          repository: pierridotite/mobile-agent-testers
+          ref: 5d7ccc9c387569c8abca1cdcbdb1f2a7eb950a17
+          persist-credentials: false
+      - name: Download already public APK and verify hash
+        run: |
+          curl -fLsS --retry 2 'https://github.com/adautoaraujo414-pixel/Arquemestre-downloads/releases/download/apk-latest/ArqueMeasure-debug.apk' -o app.apk
+          echo 'f6e6e0dbd90f33fed9bca40ffb1ae54ad2adb4cea6b370742ddf8708ef0242f2  app.apk' | sha256sum -c -
+          python3 -m pip install -q pillow
+      - name: Enable hardware acceleration
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Explore APK on disconnected Android emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 32
+          target: google_apis
+          arch: x86_64
+          profile: pixel_3a
+          ram-size: 4096M
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          script: |
+            adb shell svc wifi disable
+            adb shell svc data disable
+            adb install -r app.apk
+            APP_ID="$("$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest application-id app.apk)"
+            case "$APP_ID" in ''|*[!A-Za-z0-9._-]*) exit 1 ;; esac
+            adb shell settings put system system_locales pt-BR || true
+            adb logcat -c
+            export ECR_REAL_ADB="$(command -v adb)"
+            export PATH="$PWD/scripts/android/shim:$PATH"
+            mkdir -p results/felipe
+            python3 scripts/android/crawl.py results/felipe --app-id "$APP_ID" --persona felipe --taps 70 --minutes 8 --depth 6 > results/crawl-output.txt 2>&1
+            test -s results/felipe/findings.json
+      - name: Return encrypted compact report in logs (no artifact storage)
+        if: always()
+        shell: bash
+        run: |
+          test -s results/felipe/findings.json || { echo 'No test report generated'; exit 1; }
+          cat > report-public.pem <<'PEM'
+          -----BEGIN PUBLIC KEY-----
+          MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAlephOoo3wAUZzFPwdOZc
+          dWw42QyFbTXyAIPwYtfnrJ6ck5COzraCiM63dhN6cHMSr4sraHjq7aV9OcMuqlgm
+          1WB/xWCfdVgOBuzIpx221Ri4NxOFl9hCU+wL9B4PtIfo2V0gWheKH9Huwq1aysoj
+          Gc0FzTPx5hqjVAx+xiclXZ0QGNyT1YY1CpRDo1GRlLKs8tC6kqBISiyiPVT3EFl6
+          M5Fd28lNzZz9RelIuDeySqc2kr1wIz1T8bJ2rH9X4FYPP603IE66PFkS/26oAc4u
+          7nDtPqh1wNLsz4gr6NDhMqhlt+wDCf+Kkao1I8uof5xgsELFajVf3KcVU3i0MGZj
+          aOPNFPg3ZMkXXmJV6AUetAVEBlQiZ0+LnxnXC5LtRdk4Oru6/I5fRW7O7U8dgqlG
+          w2zuYxD7hRrgKPf8tL8mzyNDCe8/rUi705HHZkfr8Pi5Qbg3tTukkhpHuVPeCpMQ
+          b449gf/X3khHW4/xhilwxRXTH+BTtW3pJNO00o0kSdUXAgMBAAE=
+          -----END PUBLIC KEY-----
+          PEM
+          tar -czf report.tgz results/felipe/findings.json results/felipe/report.md results/crawl-output.txt
+          key=$(openssl rand -hex 32)
+          printf '%s\n' "$key" | openssl enc -aes-256-cbc -pbkdf2 -salt -in report.tgz -out report.enc -pass stdin
+          printf '%s' "$key" | openssl pkeyutl -encrypt -pubin -inkey report-public.pem -pkeyopt rsa_padding_mode:oaep -out report.key
+          echo 'REPORT_KEY_BEGIN'
+          base64 -w 76 report.key
+          echo 'REPORT_KEY_END'
+          echo 'REPORT_DATA_BEGIN'
+          base64 -w 76 report.enc
+          echo 'REPORT_DATA_END'
