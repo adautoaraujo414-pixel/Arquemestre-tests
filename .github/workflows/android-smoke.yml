@@ -24,6 +24,27 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
+      - name: Prepare test commands in one shell
+        shell: bash
+        run: |
+          cat > run-arquemestre-test.sh <<'SCRIPT'
+          set -euo pipefail
+          adb shell svc wifi disable
+          adb shell svc data disable
+          adb install -r app.apk
+          echo 'APK installed in isolated emulator'
+          APP_ID="$("$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest application-id app.apk)"
+          case "$APP_ID" in ''|*[!A-Za-z0-9._-]*) exit 1 ;; esac
+          adb shell settings put system system_locales pt-BR || true
+          adb logcat -c
+          export ECR_REAL_ADB="$(command -v adb)"
+          export PATH="$PWD/scripts/android/shim:$PATH"
+          mkdir -p results/felipe
+          echo 'Exploration starting (maximum 8 minutes)'
+          python3 scripts/android/crawl.py results/felipe --app-id "$APP_ID" --persona felipe --taps 70 --minutes 8 --depth 6 > results/crawl-output.txt 2>&1
+          test -s results/felipe/findings.json
+          python3 -c 'import json; d=json.load(open("results/felipe/findings.json")); print("Exploration complete: screens=%d taps=%d errors=%d blocked=%d" % (len(d["screens_found"]),d["taps"],len(d["issues"]),len(d["blocked"])))'
+          SCRIPT
       - name: Explore APK on disconnected Android emulator
         uses: reactivecircus/android-emulator-runner@v2
         with:
@@ -34,19 +55,7 @@ jobs:
           ram-size: 4096M
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
-          script: |
-            adb shell svc wifi disable
-            adb shell svc data disable
-            adb install -r app.apk
-            APP_ID="$("$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest application-id app.apk)"
-            case "$APP_ID" in ''|*[!A-Za-z0-9._-]*) exit 1 ;; esac
-            adb shell settings put system system_locales pt-BR || true
-            adb logcat -c
-            export ECR_REAL_ADB="$(command -v adb)"
-            export PATH="$PWD/scripts/android/shim:$PATH"
-            mkdir -p results/felipe
-            python3 scripts/android/crawl.py results/felipe --app-id "$APP_ID" --persona felipe --taps 70 --minutes 8 --depth 6 > results/crawl-output.txt 2>&1
-            test -s results/felipe/findings.json
+          script: bash run-arquemestre-test.sh
       - name: Return encrypted compact report in logs (no artifact storage)
         if: always()
         shell: bash
